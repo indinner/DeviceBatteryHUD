@@ -497,9 +497,35 @@ namespace DeviceBatteryHUD
         #endregion
 
         #region Alienware AW920H
+        private static int _awMissedPolls = 0;
+        private static int? _awLastBattery = null;
+        private static bool _awLastCharging = false;
+
+        private static bool TryReadAwInputReport07(SafeFileHandle h, out int battery, out bool charging)
+        {
+            battery = 0;
+            charging = false;
+            byte[] inRep = new byte[62];
+            inRep[0] = 0x07;
+            if (HidD_GetInputReport(h, inRep, inRep.Length))
+            {
+                if (inRep[0] == 0x07 && inRep[1] == 0xC0 && inRep[2] == 0x0A)
+                {
+                    int pct = inRep[6];
+                    if (pct > 0 && pct <= 100)
+                    {
+                        battery = pct;
+                        charging = (inRep[7] == 1);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         private static DeviceInfo QueryAlienwareAW920H(string path, DateTime now)
         {
-            bool connected = false;
+            bool gotReply = false;
             int? battery = null;
             bool charging = false;
 
@@ -507,27 +533,16 @@ namespace DeviceBatteryHUD
             {
                 if (!h.IsInvalid)
                 {
-                    // 1. Primary: synchronous HidD_GetInputReport on Report ID 0x07 (instant, reliable)
-                    byte[] inRep = new byte[62];
-                    inRep[0] = 0x07;
-                    if (HidD_GetInputReport(h, inRep, inRep.Length))
+                    int b0; bool c0;
+                    if (TryReadAwInputReport07(h, out b0, out c0))
                     {
-                        if (inRep[0] == 0x07 && inRep[1] == 0xC0 && inRep[2] == 0x0A)
-                        {
-                            int pct = inRep[6];
-                            if (pct > 0 && pct <= 100)
-                            {
-                                connected = true;
-                                battery = pct;
-                                // inRep[5]: 1 = wireless/on-battery, 2 = charging (or vice versa; check >0)
-                                charging = (inRep[7] == 1);
-                            }
-                        }
+                        gotReply = true;
+                        battery = b0;
+                        charging = c0;
                     }
-
-                    // 2. Fallback: async query 06 C0 0A -> 08 C0 09
-                    if (!connected)
+                    else
                     {
+                        // Send 06 C0 0A to refresh dongle cache, check 08 C0 09, then re-read Report 07
                         byte[] req = new byte[62];
                         req[0] = 0x06;
                         req[1] = 0xC0;
@@ -550,17 +565,38 @@ namespace DeviceBatteryHUD
                                     int pct = resp[6];
                                     if (pct > 0 && pct <= 100)
                                     {
-                                        connected = true;
+                                        gotReply = true;
                                         battery = pct;
                                         charging = (resp[5] == 1);
                                     }
                                     break;
                                 }
                             }
+                            if (!gotReply && TryReadAwInputReport07(h, out b0, out c0))
+                            {
+                                gotReply = true;
+                                battery = b0;
+                                charging = c0;
+                            }
                         }
                     }
                 }
             }
+
+            if (gotReply)
+            {
+                _awMissedPolls = 0;
+                _awLastBattery = battery;
+                _awLastCharging = charging;
+            }
+            else
+            {
+                _awMissedPolls++;
+            }
+
+            bool connected = gotReply || (_awLastBattery.HasValue && _awMissedPolls < 4);
+            int? displayBattery = gotReply ? battery : (connected ? _awLastBattery : null);
+            bool displayCharging = gotReply ? charging : (connected ? _awLastCharging : false);
 
             return new DeviceInfo
             {
@@ -569,8 +605,8 @@ namespace DeviceBatteryHUD
                 Category = DeviceCategory.Headset,
                 ConnectionType = "2.4G",
                 IsConnected = connected,
-                BatteryPercent = battery,
-                IsCharging = charging,
+                BatteryPercent = displayBattery,
+                IsCharging = displayCharging,
                 LastUpdated = now
             };
         }
