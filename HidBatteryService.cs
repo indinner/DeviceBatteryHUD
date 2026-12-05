@@ -74,6 +74,9 @@ namespace DeviceBatteryHUD
         [DllImport("hid.dll")]
         private static extern int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
 
+        [DllImport("hid.dll", SetLastError = true)]
+        private static extern bool HidD_GetInputReport(SafeFileHandle HidDeviceObject, byte[] ReportBuffer, int ReportBufferLength);
+
         [DllImport("hid.dll", CharSet = CharSet.Unicode)]
         private static extern bool HidD_GetProductString(SafeFileHandle HidDeviceObject, StringBuilder Buffer, uint BufferLength);
 
@@ -494,13 +497,9 @@ namespace DeviceBatteryHUD
         #endregion
 
         #region Alienware AW920H
-        private static int _awMissedPolls = 0;
-        private static int? _awLastBattery = null;
-        private static bool _awLastCharging = false;
-
         private static DeviceInfo QueryAlienwareAW920H(string path, DateTime now)
         {
-            bool gotReply = false;
+            bool connected = false;
             int? battery = null;
             bool charging = false;
 
@@ -508,55 +507,60 @@ namespace DeviceBatteryHUD
             {
                 if (!h.IsInvalid)
                 {
-                    byte[] req = new byte[62];
-                    req[0] = 0x06;
-                    req[1] = 0xC0;
-                    req[2] = 0x0A;
-                    byte xor = 0;
-                    for (int i = 0; i < 61; i++) xor ^= req[i];
-                    req[61] = xor;
-
-                    for (int attempt = 0; attempt < 2 && !gotReply; attempt++)
+                    // 1. Primary: synchronous HidD_GetInputReport on Report ID 0x07 (instant, reliable)
+                    byte[] inRep = new byte[62];
+                    inRep[0] = 0x07;
+                    if (HidD_GetInputReport(h, inRep, inRep.Length))
                     {
-                        if (!WriteHidOverlapped(h, req, 250)) break;
-
-                        DateTime deadline = DateTime.UtcNow.AddMilliseconds(600);
-                        while (DateTime.UtcNow < deadline)
+                        if (inRep[0] == 0x07 && inRep[1] == 0xC0 && inRep[2] == 0x0A)
                         {
-                            byte[] resp = new byte[62];
-                            int waitMs = Math.Max(20, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
-                            int n = ReadHidOverlapped(h, resp, waitMs);
-                            if (n <= 0) break;
-                            if (n >= 8 && resp[0] == 0x08 && resp[1] == 0xC0 && resp[2] == 0x09)
+                            int pct = inRep[6];
+                            if (pct > 0 && pct <= 100)
                             {
-                                int pct = resp[6];
-                                if (pct > 0 && pct <= 100)
+                                connected = true;
+                                battery = pct;
+                                // inRep[5]: 1 = wireless/on-battery, 2 = charging (or vice versa; check >0)
+                                charging = (inRep[7] == 1);
+                            }
+                        }
+                    }
+
+                    // 2. Fallback: async query 06 C0 0A -> 08 C0 09
+                    if (!connected)
+                    {
+                        byte[] req = new byte[62];
+                        req[0] = 0x06;
+                        req[1] = 0xC0;
+                        req[2] = 0x0A;
+                        byte xor = 0;
+                        for (int i = 0; i < 61; i++) xor ^= req[i];
+                        req[61] = xor;
+
+                        if (WriteHidOverlapped(h, req, 200))
+                        {
+                            DateTime deadline = DateTime.UtcNow.AddMilliseconds(350);
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                byte[] resp = new byte[62];
+                                int waitMs = Math.Max(20, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
+                                int n = ReadHidOverlapped(h, resp, waitMs);
+                                if (n <= 0) break;
+                                if (n >= 8 && resp[0] == 0x08 && resp[1] == 0xC0 && resp[2] == 0x09)
                                 {
-                                    gotReply = true;
-                                    battery = pct;
-                                    charging = (resp[5] == 1);
+                                    int pct = resp[6];
+                                    if (pct > 0 && pct <= 100)
+                                    {
+                                        connected = true;
+                                        battery = pct;
+                                        charging = (resp[5] == 1);
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                 }
             }
-
-            if (gotReply)
-            {
-                _awMissedPolls = 0;
-                _awLastBattery = battery;
-                _awLastCharging = charging;
-            }
-            else
-            {
-                _awMissedPolls++;
-            }
-
-            bool connected = gotReply || (_awLastBattery.HasValue && _awMissedPolls < 3);
-            int? displayBattery = gotReply ? battery : (connected ? _awLastBattery : null);
-            bool displayCharging = gotReply ? charging : (connected ? _awLastCharging : false);
 
             return new DeviceInfo
             {
@@ -565,8 +569,8 @@ namespace DeviceBatteryHUD
                 Category = DeviceCategory.Headset,
                 ConnectionType = "2.4G",
                 IsConnected = connected,
-                BatteryPercent = displayBattery,
-                IsCharging = displayCharging,
+                BatteryPercent = battery,
+                IsCharging = charging,
                 LastUpdated = now
             };
         }
