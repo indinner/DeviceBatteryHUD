@@ -494,9 +494,13 @@ namespace DeviceBatteryHUD
         #endregion
 
         #region Alienware AW920H
+        private static int _awMissedPolls = 0;
+        private static int? _awLastBattery = null;
+        private static bool _awLastCharging = false;
+
         private static DeviceInfo QueryAlienwareAW920H(string path, DateTime now)
         {
-            bool connected = false;
+            bool gotReply = false;
             int? battery = null;
             bool charging = false;
 
@@ -512,13 +516,15 @@ namespace DeviceBatteryHUD
                     for (int i = 0; i < 61; i++) xor ^= req[i];
                     req[61] = xor;
 
-                    if (WriteHidOverlapped(h, req, 250))
+                    for (int attempt = 0; attempt < 2 && !gotReply; attempt++)
                     {
-                        DateTime deadline = DateTime.UtcNow.AddMilliseconds(350);
+                        if (!WriteHidOverlapped(h, req, 250)) break;
+
+                        DateTime deadline = DateTime.UtcNow.AddMilliseconds(600);
                         while (DateTime.UtcNow < deadline)
                         {
                             byte[] resp = new byte[62];
-                            int waitMs = Math.Max(15, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
+                            int waitMs = Math.Max(20, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
                             int n = ReadHidOverlapped(h, resp, waitMs);
                             if (n <= 0) break;
                             if (n >= 8 && resp[0] == 0x08 && resp[1] == 0xC0 && resp[2] == 0x09)
@@ -526,7 +532,7 @@ namespace DeviceBatteryHUD
                                 int pct = resp[6];
                                 if (pct > 0 && pct <= 100)
                                 {
-                                    connected = true;
+                                    gotReply = true;
                                     battery = pct;
                                     charging = (resp[5] == 1);
                                 }
@@ -537,6 +543,21 @@ namespace DeviceBatteryHUD
                 }
             }
 
+            if (gotReply)
+            {
+                _awMissedPolls = 0;
+                _awLastBattery = battery;
+                _awLastCharging = charging;
+            }
+            else
+            {
+                _awMissedPolls++;
+            }
+
+            bool connected = gotReply || (_awLastBattery.HasValue && _awMissedPolls < 3);
+            int? displayBattery = gotReply ? battery : (connected ? _awLastBattery : null);
+            bool displayCharging = gotReply ? charging : (connected ? _awLastCharging : false);
+
             return new DeviceInfo
             {
                 Id = "aw920h_413c_a515",
@@ -544,8 +565,8 @@ namespace DeviceBatteryHUD
                 Category = DeviceCategory.Headset,
                 ConnectionType = "2.4G",
                 IsConnected = connected,
-                BatteryPercent = battery,
-                IsCharging = charging,
+                BatteryPercent = displayBattery,
+                IsCharging = displayCharging,
                 LastUpdated = now
             };
         }
